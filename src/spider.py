@@ -30,7 +30,7 @@ from . import JS_SCRIPT_PATH, utils
 from .utils import trace_error_decorator, generate_random_string
 from .logger import script_path, logger
 from .room import get_sec_user_id, get_unique_id, UnsupportedUrlError
-from .http_clients.async_http import async_req
+from .http_clients.async_http import async_req, async_req_json
 from .ab_sign import ab_sign
 
 
@@ -956,11 +956,14 @@ async def get_sooplive_cdn_url(broad_no: str, proxy_addr: OptionalStr = None, co
     }
 
     url2 = 'https://livestream-manager.sooplive.com/broad_stream_assign.html?' + urllib.parse.urlencode(params)
-    json_str = await async_req(url=url2, proxy_addr=proxy_addr, headers=headers, abroad=True)
     try:
-        json_data = json.loads(json_str)
+        # 该接口的 CDN 会在响应前用 GOAWAY 关闭 HTTP/2 连接（ConnectionTerminated），
+        # 因此固定走 HTTP/1.1，并对传输层失败重试。
+        json_data = await async_req_json(
+            url=url2, proxy_addr=proxy_addr, headers=headers, http2=False, retries=2
+        )
     except Exception as e:
-        raise RuntimeError(f"获取SOOP CDN播放地址失败，接口未返回有效JSON内容 (响应内容: {str(json_str)[:150]}): {e}")
+        raise RuntimeError(f"获取SOOP CDN播放地址失败: {e}") from e
 
     return json_data
 
@@ -997,11 +1000,12 @@ async def get_sooplive_tk(url: str, rtype: str, proxy_addr: OptionalStr = None, 
     }
 
     url2 = f'https://live.sooplive.co.kr/afreeca/player_live_api.php?bjid={bj_id}'
-    json_str = await async_req(url=url2, proxy_addr=proxy_addr, headers=headers, data=data, abroad=True)
     try:
-        json_data = json.loads(json_str)
+        json_data = await async_req_json(
+            url=url2, proxy_addr=proxy_addr, headers=headers, data=data, retries=2
+        )
     except Exception as e:
-        raise RuntimeError(f"获取SOOP Token ({rtype}) 失败，返回非JSON内容 (响应内容: {str(json_str)[:150]}): {e}")
+        raise RuntimeError(f"获取SOOP Token ({rtype}) 失败: {e}") from e
 
     if rtype == 'aid':
         token = json_data["CHANNEL"]["AID"]
@@ -1026,8 +1030,7 @@ def get_soop_headers(cookies):
 async def _get_soop_channel_info_global(bj_id, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> str:
     headers = get_soop_headers(cookies)
     api = 'https://api.sooplive.com/v2/channel/info/' + str(bj_id)
-    json_str = await async_req(api, proxy_addr=proxy_addr, headers=headers)
-    json_data = json.loads(json_str)
+    json_data = await async_req_json(api, proxy_addr=proxy_addr, headers=headers, retries=2)
     nickname = json_data['data']['streamerChannelInfo']['nickname']
     channelId = json_data['data']['streamerChannelInfo']['channelId']
     anchor_name = f"{nickname}-{channelId}"
@@ -1037,8 +1040,7 @@ async def _get_soop_channel_info_global(bj_id, proxy_addr: OptionalStr = None, c
 async def _get_soop_stream_info_global(bj_id, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> tuple:
     headers = get_soop_headers(cookies)
     api = 'https://api.sooplive.com/v2/stream/info/' + str(bj_id)
-    json_str = await async_req(api, proxy_addr=proxy_addr, headers=headers)
-    json_data = json.loads(json_str)
+    json_data = await async_req_json(api, proxy_addr=proxy_addr, headers=headers, retries=2)
     status = json_data['data']['isStream']
     title = json_data['data']['title']
     return status, title
