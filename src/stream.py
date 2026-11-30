@@ -14,7 +14,6 @@ import json
 import time
 import random
 import re
-from operator import itemgetter
 import urllib.parse
 import urllib.request
 from .utils import trace_error_decorator
@@ -86,26 +85,37 @@ async def get_tiktok_stream_url(json_data: dict, video_quality: str, proxy_addr:
     def get_video_quality_url(stream, q_key) -> list:
         play_list = []
         for key in stream:
-            url_info = stream[key]['main']
-            sdk_params = url_info['sdk_params']
-            sdk_params = json.loads(sdk_params)
-            vbitrate = int(sdk_params['vbitrate'])
+            url_info = (stream[key] or {}).get('main') or {}
+            play_url = url_info.get(q_key)
+            if not play_url:
+                continue
+            try:
+                sdk_params = json.loads(url_info.get('sdk_params') or '{}')
+            except (TypeError, ValueError):
+                continue
+
+            resolution = sdk_params.get('resolution')
+            if not resolution:
+                continue
+            try:
+                width, height = map(int, str(resolution).split('x'))
+                vbitrate = int(sdk_params.get('vbitrate') or 0)
+            except (TypeError, ValueError):
+                continue
+
             v_codec = sdk_params.get('VCodec', '')
+            separator = '?' if play_url.endswith(('.flv', '.m3u8')) else '&'
+            play_url = f'{play_url}{separator}codec={v_codec}'
+            play_list.append({
+                'url': play_url,
+                'vbitrate': vbitrate,
+                'resolution': (width, height),
+                'codec': v_codec,
+            })
 
-            play_url = ''
-            if url_info.get(q_key):
-                if url_info[q_key].endswith(".flv") or url_info[q_key].endswith(".m3u8"):
-                    play_url = url_info[q_key] + '?codec=' + v_codec
-                else:
-                    play_url = url_info[q_key] + '&codec=' + v_codec
-
-            resolution = sdk_params['resolution']
-            if vbitrate != 0 and resolution:
-                width, height = map(int, resolution.split('x'))
-                play_list.append({'url': play_url, 'vbitrate': vbitrate, 'resolution': (width, height)})
-
-        play_list.sort(key=itemgetter('vbitrate'), reverse=True)
-        play_list.sort(key=lambda x: (-x['vbitrate'], -x['resolution'][0], -x['resolution'][1]))
+        # 分辨率优先、码率其次。TikTok 的 origin 档 vbitrate 可能是 0，
+        # 所以不能再用 vbitrate != 0 过滤，否则会把最高画质整档丢掉。
+        play_list.sort(key=lambda x: (-x['resolution'][0] * x['resolution'][1], -x['vbitrate']))
         return play_list
 
     live_room = json_data['LiveRoom']['liveRoomUserInfo']
@@ -119,24 +129,51 @@ async def get_tiktok_stream_url(json_data: dict, video_quality: str, proxy_addr:
     }
 
     if status == 2:
-        stream_data = live_room['liveRoom']['streamData']['pull_data']['stream_data']
-        stream_data = json.loads(stream_data).get('data', {})
+        pull_data = live_room['liveRoom']['streamData']['pull_data']
+        stream_data = json.loads(pull_data['stream_data']).get('data', {})
         flv_url_list = get_video_quality_url(stream_data, 'flv')
         m3u8_url_list = get_video_quality_url(stream_data, 'hls')
+
+        # TikTok 的原画/1080p 常常只存在于 H.265（hevcStreamData），
+        # 而 H.264 的 streamData 最高只给到 720p；只有 HEVC 能提供更高分辨率时才切换，
+        # 其余房间保持原来的 H.264 行为（播放兼容性更好）。
+        hevc_pull_data = (live_room['liveRoom'].get('hevcStreamData') or {}).get('pull_data') or {}
+        hevc_stream_data = {}
+        if hevc_pull_data.get('stream_data'):
+            hevc_stream_data = json.loads(hevc_pull_data['stream_data']).get('data', {})
+        hevc_flv_list = get_video_quality_url(hevc_stream_data, 'flv')
+        hevc_m3u8_list = get_video_quality_url(hevc_stream_data, 'hls')
+
+        def _max_pixels(items: list) -> int:
+            return max((w * h for w, h in (i['resolution'] for i in items)), default=0)
+
+        sources = [(m3u8_url_list, flv_url_list)]
+        if hevc_m3u8_list and hevc_flv_list:
+            sources.append((hevc_m3u8_list, hevc_flv_list))
+        m3u8_url_list, flv_url_list = max(sources, key=lambda pair: _max_pixels(pair[0]))
+
+        if not m3u8_url_list or not flv_url_list:
+            return result
 
         while len(flv_url_list) < 5:
             flv_url_list.append(flv_url_list[-1])
         while len(m3u8_url_list) < 5:
             m3u8_url_list.append(m3u8_url_list[-1])
         video_quality, quality_index = get_quality_index(video_quality)
+        quality_index = min(quality_index, len(m3u8_url_list) - 1)
         flv_dict: dict = flv_url_list[quality_index]
         m3u8_dict: dict = m3u8_url_list[quality_index]
 
         check_url = m3u8_dict.get('url') or flv_dict.get('url')
-        ok = await get_response_status(url=check_url, proxy_addr=proxy_addr, http2=False)
+        ok = await get_response_status(
+            url=check_url, proxy_addr=proxy_addr, http2=False,
+            headers={'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                                   '(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36',
+                     'referer': 'https://www.tiktok.com/'}
+        )
 
         if not ok:
-            index = quality_index + 1 if quality_index < 4 else quality_index - 1
+            index = min(quality_index + 1, len(m3u8_url_list) - 1)
             flv_dict: dict = flv_url_list[index]
             m3u8_dict: dict = m3u8_url_list[index]
 
