@@ -599,14 +599,52 @@ async def get_douyu_stream_data(rid: str, rate: str = '-1', proxy_addr: Optional
     if cookies:
         headers['Cookie'] = cookies
 
-    sign_str = await get_token_js(rid, did, proxy_addr=proxy_addr, headers=headers)
-
-    data = f"{sign_str}&cdn=&rate={rate}&hevc=1&fa=0&ive=0"
-
     app_api = f'https://www.douyu.com/lapi/live/getH5PlayV1/{rid}'
     headers['Content-Type'] = 'application/x-www-form-urlencoded'
-    json_str = await async_req(url=app_api, proxy_addr=proxy_addr, headers=headers, data=data)
-    json_data = json.loads(json_str)
+
+    async def request_play(fa: str) -> dict:
+        # 签名里带时间戳，每次请求都要重新获取，不能复用
+        sign_str = await get_token_js(rid, did, proxy_addr=proxy_addr, headers=headers)
+        data = f"{sign_str}&cdn=&rate={rate}&hevc=1&fa={fa}&ive=0"
+        json_str = await async_req(url=app_api, proxy_addr=proxy_addr, headers=headers, data=data)
+        return json.loads(json_str)
+
+    def granted_rate(payload: dict) -> int | None:
+        try:
+            return int(payload['data']['rate'])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def ensure_ok(payload: dict) -> None:
+        error = payload.get('error')
+        if error not in (0, None):
+            raise RuntimeError(
+                f"Douyu getH5PlayV1 error {error}: {payload.get('msg') or ''} (room {rid})"
+            )
+
+    json_data = await request_play('0')
+    ensure_ok(json_data)
+
+    # 未登录或登录票据过期时，斗鱼会把原画静默降成蓝光（rate=4），
+    # 而 fa=1 即使匿名也能拿到原画。只在确实被降档时才补一次请求，
+    # 登录正常时行为和以前完全一致（仍然只发一次请求）。
+    requested_rate = int(rate) if str(rate).isdigit() else None
+    actual_rate = granted_rate(json_data)
+    if requested_rate is not None and actual_rate is not None and actual_rate > requested_rate:
+        try:
+            fallback_data = await request_play('1')
+            ensure_ok(fallback_data)
+        except Exception as e:
+            logger.warning(f"Douyu room {rid} retry with fa=1 failed: {e}")
+        else:
+            fallback_rate = granted_rate(fallback_data)
+            if fallback_rate is not None and fallback_rate < actual_rate:
+                logger.warning(
+                    f"Douyu room {rid} downgraded to rate {actual_rate}, "
+                    f"fa=1 retry returned rate {fallback_rate}"
+                )
+                json_data = fallback_data
+
     return json_data
 
 
