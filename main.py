@@ -609,6 +609,28 @@ def select_source_url(link, stream_info):
     return stream_info.get('record_url')
 
 
+_ffmpeg_major_version = None
+
+
+def get_ffmpeg_major_version() -> int:
+    """返回 ffmpeg 主版本号；取不到时返回 0。
+
+    ffmpeg 9 起把 -thread_queue_size 归为 muxer 选项，不能再作为输入参数使用，
+    这里用它做版本判断。
+    """
+    global _ffmpeg_major_version
+    if _ffmpeg_major_version is None:
+        try:
+            output = subprocess.check_output(
+                ["ffmpeg", "-version"], stderr=subprocess.STDOUT, text=True, timeout=10
+            )
+            match = re.search(r"ffmpeg version\s+n?(\d+)", output)
+            _ffmpeg_major_version = int(match.group(1)) if match else 0
+        except Exception:
+            _ffmpeg_major_version = 0
+    return _ffmpeg_major_version
+
+
 def start_record(url_data: tuple, count_variable: int = -1) -> None:
     global error_count, weverse_cookie, weverse_refresh_token, berriz_cookie
 
@@ -1313,6 +1335,15 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                     "-correct_ts_overflow", "1",
                                     "-avoid_negative_ts", "1"
                                 ]
+
+                                # ffmpeg 9+ 已把 -thread_queue_size 归为 muxer 选项，
+                                # 继续放在输入参数里会报 "cannot be applied to input url"
+                                if get_ffmpeg_major_version() >= 9:
+                                    try:
+                                        tqs_index = ffmpeg_command.index("-thread_queue_size")
+                                        del ffmpeg_command[tqs_index:tqs_index + 2]
+                                    except ValueError:
+                                        pass
 
                                 headers = get_record_headers(platform, record_url)
                                 if platform == 'Weverse':
