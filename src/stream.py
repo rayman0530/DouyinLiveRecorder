@@ -152,8 +152,13 @@ async def get_tiktok_stream_url(json_data: dict, video_quality: str, proxy_addr:
             sources.append((hevc_m3u8_list, hevc_flv_list))
         m3u8_url_list, flv_url_list = max(sources, key=lambda pair: _max_pixels(pair[0]))
 
-        if not m3u8_url_list or not flv_url_list:
+        # 部分房间只提供 FLV 或只提供 HLS，不能因为缺一种就判定为未开播
+        if not m3u8_url_list and not flv_url_list:
             return result
+        if not m3u8_url_list:
+            m3u8_url_list = list(flv_url_list)
+        if not flv_url_list:
+            flv_url_list = list(m3u8_url_list)
 
         while len(flv_url_list) < 5:
             flv_url_list.append(flv_url_list[-1])
