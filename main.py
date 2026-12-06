@@ -9,6 +9,7 @@ Copyright (c) 2023-2025 by Hmily, All Rights Reserved.
 Function: Record live stream video.
 """
 import asyncio
+import json
 import os
 import sys
 import builtins
@@ -28,6 +29,7 @@ from typing import Any
 import configparser
 import httpx
 from src import spider, stream
+from src.scheduler import Scheduler
 from src.proxy import ProxyDetector
 from src.utils import logger
 from src import utils
@@ -113,7 +115,10 @@ def display_info() -> None:
             if exit_recording:
                 break
             print(f"\r共监测{monitoring}个直播中", end=" | ")
-            print(f"同一时间访问网络的线程数: {max_request}", end=" | ")
+            if scheduler.enabled:
+                print(f"平台车道数: {len(scheduler.snapshot())}", end=" | ")
+            else:
+                print(f"同一时间访问网络的线程数: {max_request}", end=" | ")
             print(f"是否开启代理录制: {'是' if use_proxy else '否'}", end=" | ")
             if split_video_by_time:
                 print(f"录制分段开启: {split_time}秒", end=" | ")
@@ -598,6 +603,38 @@ def is_flv_preferred_platform(link):
     return any(i in link for i in ["douyin", "tiktok", "douyu"])
 
 
+_douyin_room_id_cache: dict[str, str] = {}
+
+
+def record_douyin_room_id(record_url: str, json_data) -> None:
+    """记录 web_rid 与当前广播 room_id 的对应关系。
+
+    用于验证“广播 ID 是否随每次开播变化”：如果稳定，抖音就能改用
+    check_alive 做批量探测（592 个房间 → 个位数请求）。结果追加写入
+    logs/douyin_room_ids.jsonl，便于事后对比同一房间两次开播的 ID。
+    """
+    try:
+        if not isinstance(json_data, dict):
+            return
+        room_id = str(json_data.get('id_str') or json_data.get('id') or '')
+        if not room_id:
+            return
+        web_rid = record_url.split('?')[0].rstrip('/').rsplit('/', 1)[-1]
+        if _douyin_room_id_cache.get(web_rid) == room_id:
+            return
+        _douyin_room_id_cache[web_rid] = room_id
+        os.makedirs('logs', exist_ok=True)
+        with open(os.path.join('logs', 'douyin_room_ids.jsonl'), 'a', encoding='utf-8') as fp:
+            fp.write(json.dumps({
+                'ts': int(time.time()),
+                'web_rid': web_rid,
+                'room_id': room_id,
+                'status': json_data.get('status'),
+            }, ensure_ascii=False) + '\n')
+    except Exception:
+        pass
+
+
 def select_source_url(link, stream_info):
     if is_flv_preferred_platform(link):
         codec = utils.get_query_params(stream_info.get('flv_url'), "codec")
@@ -634,6 +671,11 @@ def get_ffmpeg_major_version() -> int:
 def start_record(url_data: tuple, count_variable: int = -1) -> None:
     global error_count, weverse_cookie, weverse_refresh_token, berriz_cookie
 
+    platform = '未知平台'
+    # 启动错峰：1084 个房间如果同一秒发起第一次探测，会形成一波瞬时并发
+    if scheduler.enabled:
+        time.sleep(scheduler.startup_delay(min(delay_default, 120)))
+
     while not exit_recording:
         try:
             record_finished = False
@@ -668,7 +710,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     port_info = []
                     if record_url.find("douyin.com/") > -1:
                         platform = '抖音直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             if 'v.douyin.com' not in record_url and '/user/' not in record_url:
                                 json_data = asyncio.run(spider.get_douyin_web_stream_data(
                                     url=record_url,
@@ -679,12 +721,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                     url=record_url,
                                     proxy_addr=proxy_address,
                                     cookies=dy_cookie))
+                            record_douyin_room_id(record_url, json_data)
                             port_info = asyncio.run(
                                 stream.get_douyin_stream_url(json_data, record_quality, proxy_address))
 
                     elif record_url.find("https://www.tiktok.com/") > -1:
                         platform = 'TikTok直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             if global_proxy or proxy_address:
                                 json_data = asyncio.run(spider.get_tiktok_stream_data(
                                     url=record_url,
@@ -697,7 +740,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("https://live.kuaishou.com/") > -1:
                         platform = '快手直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_kuaishou_stream_data(
                                 url=record_url,
                                 proxy_addr=proxy_address,
@@ -706,7 +749,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("https://www.huya.com/") > -1:
                         platform = '虎牙直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             if record_quality not in ['OD', 'BD', 'UHD']:
                                 json_data = asyncio.run(spider.get_huya_stream_data(
                                     url=record_url,
@@ -722,7 +765,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("https://www.douyu.com/") > -1:
                         platform = '斗鱼直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_douyu_info_data(
                                 url=record_url, proxy_addr=proxy_address, cookies=douyu_cookie))
                             port_info = asyncio.run(stream.get_douyu_stream_url(
@@ -731,14 +774,14 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("https://www.yy.com/") > -1:
                         platform = 'YY直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_yy_stream_data(
                                 url=record_url, proxy_addr=proxy_address, cookies=yy_cookie))
                             port_info = asyncio.run(stream.get_yy_stream_url(json_data))
 
                     elif record_url.find("https://live.bilibili.com/") > -1:
                         platform = 'B站直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_bilibili_room_info(
                                 url=record_url, proxy_addr=proxy_address, cookies=bili_cookie))
                             port_info = asyncio.run(stream.get_bilibili_stream_url(
@@ -747,26 +790,26 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     elif record_url.find("http://xhslink.com/") > -1 or \
                             record_url.find("https://www.xiaohongshu.com/") > -1:
                         platform = '小红书直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_xhs_stream_url(
                                 record_url, proxy_addr=proxy_address, cookies=xhs_cookie))
                             retry += 1
 
                     elif record_url.find("www.bigo.tv/") > -1 or record_url.find("slink.bigovideo.tv/") > -1:
                         platform = 'Bigo直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_bigo_stream_url(
                                 record_url, proxy_addr=proxy_address, cookies=bigo_cookie))
 
                     elif record_url.find("https://app.blued.cn/") > -1:
                         platform = 'Blued直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_blued_stream_url(
                                 record_url, proxy_addr=proxy_address, cookies=blued_cookie))
 
                     elif record_url.find("sooplive.co.kr/") > -1 or record_url.find("sooplive.com/") > -1:
                         platform = 'SOOP'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             if global_proxy or proxy_address:
                                 json_data = asyncio.run(spider.get_sooplive_stream_data(
                                     url=record_url, proxy_addr=proxy_address,
@@ -784,7 +827,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("weverse.io/") > -1:
                         platform = 'Weverse'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             if global_proxy or proxy_address:
                                 json_data = asyncio.run(spider.get_weverse_stream_data(
                                     url=record_url,
@@ -807,7 +850,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("berriz.in") > -1:
                         platform = 'Berriz'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_berriz_stream_data(
                                 url=record_url,
                                 proxy_addr=proxy_address,
@@ -817,20 +860,20 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("cc.163.com/") > -1:
                         platform = '网易CC直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_netease_stream_data(
                                 url=record_url, cookies=netease_cookie))
                             port_info = asyncio.run(stream.get_netease_stream_url(json_data, record_quality))
 
                     elif record_url.find("qiandurebo.com/") > -1:
                         platform = '千度热播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_qiandurebo_stream_data(
                                 url=record_url, proxy_addr=proxy_address, cookies=qiandurebo_cookie))
 
                     elif record_url.find("www.pandalive.co.kr/") > -1 or record_url.find("pandalive.co.kr/") > -1:
                         platform = 'PandaTV'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             if global_proxy or proxy_address:
                                 json_data = asyncio.run(spider.get_pandatv_stream_data(
                                     url=record_url,
@@ -843,13 +886,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("fm.missevan.com/") > -1:
                         platform = '猫耳FM直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_maoerfm_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=maoerfm_cookie))
 
                     elif record_url.find("www.winktv.co.kr/") > -1:
                         platform = 'WinkTV'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             if global_proxy or proxy_address:
                                 json_data = asyncio.run(spider.get_winktv_stream_data(
                                     url=record_url,
@@ -861,7 +904,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("www.flextv.co.kr/") > -1 or record_url.find("www.ttinglive.com/") > -1:
                         platform = 'FlexTV'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             if global_proxy or proxy_address:
                                 json_data = asyncio.run(spider.get_flextv_stream_data(
                                     url=record_url,
@@ -883,14 +926,14 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("look.163.com/") > -1:
                         platform = 'Look直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_looklive_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=look_cookie
                             ))
 
                     elif record_url.find("www.popkontv.com/") > -1:
                         platform = 'PopkonTV'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             if global_proxy or proxy_address:
                                 port_info = asyncio.run(spider.get_popkontv_stream_url(
                                     url=record_url,
@@ -911,7 +954,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("twitcasting.tv/") > -1:
                         platform = 'TwitCasting'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_twitcasting_stream_url(
                                 url=record_url,
                                 proxy_addr=proxy_address,
@@ -930,7 +973,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("live.baidu.com/") > -1:
                         platform = '百度直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_baidu_stream_data(
                                 url=record_url,
                                 proxy_addr=proxy_address,
@@ -939,7 +982,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("weibo.com/") > -1:
                         platform = '微博直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_weibo_stream_data(
                                 url=record_url, proxy_addr=proxy_address, cookies=weibo_cookie))
                             port_info = asyncio.run(stream.get_stream_url(
@@ -947,13 +990,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("kugou.com/") > -1:
                         platform = '酷狗直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_kugou_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=kugou_cookie))
 
                     elif record_url.find("www.twitch.tv/") > -1:
                         platform = 'TwitchTV'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             if global_proxy or proxy_address:
                                 json_data = asyncio.run(spider.get_twitchtv_stream_data(
                                     url=record_url,
@@ -967,7 +1010,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     elif record_url.find("www.liveme.com/") > -1:
                         if global_proxy or proxy_address:
                             platform = 'LiveMe'
-                            with semaphore:
+                            with scheduler.gate(platform):
                                 port_info = asyncio.run(spider.get_liveme_stream_url(
                                     url=record_url, proxy_addr=proxy_address, cookies=liveme_cookie))
                         else:
@@ -975,26 +1018,26 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("www.huajiao.com/") > -1:
                         platform = '花椒直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_huajiao_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=huajiao_cookie))
 
                     elif record_url.find("7u66.com/") > -1:
                         platform = '流星直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_liuxing_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=liuxing_cookie))
 
                     elif record_url.find("showroom-live.com/") > -1:
                         platform = 'ShowRoom'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_showroom_stream_data(
                                 url=record_url, proxy_addr=proxy_address, cookies=showroom_cookie))
                             port_info = asyncio.run(stream.get_stream_url(json_data, record_quality, spec=True))
 
                     elif record_url.find("live.acfun.cn/") > -1 or record_url.find("m.acfun.cn/") > -1:
                         platform = 'Acfun'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_acfun_stream_data(
                                 url=record_url, proxy_addr=proxy_address, cookies=acfun_cookie))
                             port_info = asyncio.run(stream.get_stream_url(
@@ -1002,86 +1045,86 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("live.tlclw.com/") > -1:
                         platform = '畅聊直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_changliao_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=changliao_cookie))
 
                     elif record_url.find("ybw1666.com/") > -1:
                         platform = '音播直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_yinbo_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=yinbo_cookie))
 
                     elif record_url.find("www.inke.cn/") > -1:
                         platform = '映客直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_yingke_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=yingke_cookie))
 
                     elif record_url.find("www.zhihu.com/") > -1:
                         platform = '知乎直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_zhihu_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=zhihu_cookie))
 
                     elif record_url.find("chzzk.naver.com/") > -1:
                         platform = 'CHZZK'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_chzzk_stream_data(
                                 url=record_url, proxy_addr=proxy_address, cookies=chzzk_cookie))
                             port_info = asyncio.run(stream.get_stream_url(json_data, record_quality, spec=True))
 
                     elif record_url.find("www.haixiutv.com/") > -1:
                         platform = '嗨秀直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_haixiu_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=haixiu_cookie))
 
                     elif record_url.find("vvxqiu.com/") > -1:
                         platform = 'VV星球'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_vvxqiu_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=vvxqiu_cookie))
 
                     elif record_url.find("17.live/") > -1:
                         platform = '17Live'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_17live_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=yiqilive_cookie))
 
                     elif record_url.find("www.lang.live/") > -1:
                         platform = '浪Live'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_langlive_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=langlive_cookie))
 
                     elif record_url.find("m.pp.weimipopo.com/") > -1:
                         platform = '漂漂直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_pplive_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=pplive_cookie))
 
                     elif record_url.find(".6.cn/") > -1:
                         platform = '六间房直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_6room_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=six_room_cookie))
 
                     elif record_url.find("lehaitv.com/") > -1:
                         platform = '乐嗨直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_haixiu_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=lehaitv_cookie))
 
                     elif record_url.find("h.catshow168.com/") > -1:
                         platform = '花猫直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_pplive_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=huamao_cookie))
 
                     elif record_url.find("live.shopee") > -1 or record_url.find("shp.ee/") > -1:
                         platform = 'shopee'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_shopee_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=shopee_cookie))
                             if port_info.get('uid'):
@@ -1089,14 +1132,14 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("www.youtube.com/") > -1 or record_url.find("youtu.be/") > -1:
                         platform = 'Youtube'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_youtube_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=youtube_cookie))
                             port_info = asyncio.run(stream.get_stream_url(json_data, record_quality, spec=True))
 
                     elif record_url.find("tb.cn") > -1 or record_url.find("taobao.com") > -1:
                         platform = '淘宝直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             json_data = asyncio.run(spider.get_taobao_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=taobao_cookie))
                             port_info = asyncio.run(stream.get_stream_url(
@@ -1106,15 +1149,15 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("3.cn") > -1 or record_url.find("m.jd.com") > -1:
                         platform = '京东直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_jd_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=jd_cookie))
 
                     elif record_url.find("faceit.com/") > -1:
                         platform = 'faceit'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             if global_proxy or proxy_address:
-                                with semaphore:
+                                with scheduler.gate(platform):
                                     json_data = asyncio.run(spider.get_faceit_stream_data(
                                         url=record_url, proxy_addr=proxy_address, cookies=faceit_cookie))
                                     port_info = asyncio.run(stream.get_stream_url(json_data, record_quality, spec=True))
@@ -1123,31 +1166,31 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     elif record_url.find("www.miguvideo.com") > -1 or record_url.find("m.miguvideo.com") > -1:
                         platform = '咪咕直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_migu_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=migu_cookie))
 
                     elif record_url.find("show.lailianjie.com") > -1:
                         platform = '连接直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_lianjie_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=lianjie_cookie))
 
                     elif record_url.find("www.imkktv.com") > -1:
                         platform = '来秀直播'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_laixiu_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=laixiu_cookie))
 
                     elif record_url.find("www.picarto.tv") > -1:
                         platform = 'Picarto'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             port_info = asyncio.run(spider.get_picarto_stream_url(
                                 url=record_url, proxy_addr=proxy_address, cookies=picarto_cookie))
 
                     elif record_url.find("instagram.com/") > -1:
                         platform = 'Instagram'
-                        with semaphore:
+                        with scheduler.gate(platform):
                             if global_proxy or proxy_address:
                                 json_data = asyncio.run(spider.get_instagram_stream_data(
                                     url=record_url,
@@ -1789,10 +1832,12 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                 except Exception as e:
                     logger.error(f"[{record_url}] 错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
+                    scheduler.report_failure(platform, e)
                     with max_request_lock:
                         error_count += 1
                         error_window.append(1)
 
+                scheduler.report_success(platform)
                 num = random.randint(-5, 5) + delay_default
                 if num < 0:
                     num = 0
@@ -1829,6 +1874,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     print('\r检测直播间中...', end="")
         except Exception as e:
             logger.error(f"[{record_url}] 错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
+            scheduler.report_failure(platform, e)
             with max_request_lock:
                 error_count += 1
                 error_window.append(1)
@@ -1918,6 +1964,16 @@ t3.start()
 utils.remove_duplicate_lines(url_config_file)
 
 
+def read_optional_config(section: str, option: str, default_value: Any) -> Any:
+    """读取可选配置；不存在时返回默认值，不写回配置文件。"""
+    with utils.config_lock:
+        try:
+            config.read(config_file, encoding=text_encoding)
+            return config.get(section, option)
+        except (configparser.NoSectionError, configparser.NoOptionError):
+            return default_value
+
+
 def read_config_value(config_parser: configparser.RawConfigParser, section: str, option: str, default_value: Any) \
         -> Any:
     with utils.config_lock:
@@ -2002,7 +2058,14 @@ while not exit_recording:
     proxy_addr_bak = read_config_value(config, '录制设置', '代理地址', "")
     proxy_addr = None if not use_proxy else proxy_addr_bak
     max_request = int(read_config_value(config, '录制设置', '同一时间访问网络的线程数', 3))
-    semaphore = threading.Semaphore(max_request)
+    schedule_enabled = read_optional_config('调度', '启用车道限速(是/否)', "是") != '否'
+    schedule_interval = float(read_optional_config('调度', '每平台请求间隔(秒)', 1.0) or 1.0)
+    schedule_cooldown = float(read_optional_config('调度', '风控冷却(秒)', 120.0) or 120.0)
+    scheduler = Scheduler(
+        enabled=schedule_enabled,
+        interval=schedule_interval,
+        cooldown=schedule_cooldown,
+    )
     delay_default = int(read_config_value(config, '录制设置', '循环时间(秒)', 120))
     local_delay_default = int(read_config_value(config, '录制设置', '排队读取网址时间(秒)', 0))
     loop_time = options.get(read_config_value(config, '录制设置', '是否显示循环秒数', "否"), False)
@@ -2355,8 +2418,9 @@ while not exit_recording:
     if first_run:
         t = threading.Thread(target=display_info, args=(), daemon=False)
         t.start()
-        t2 = threading.Thread(target=adjust_max_request, args=(), daemon=False)
-        t2.start()
+        if not scheduler.enabled:
+            t2 = threading.Thread(target=adjust_max_request, args=(), daemon=False)
+            t2.start()
         first_run = False
 
     time.sleep(3)
