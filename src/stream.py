@@ -147,10 +147,14 @@ async def get_tiktok_stream_url(json_data: dict, video_quality: str, proxy_addr:
         def _max_pixels(items: list) -> int:
             return max((w * h for w, h in (i['resolution'] for i in items)), default=0)
 
+        # 注意：有些房间只给 FLV、没有 HLS，此时 hevc_m3u8_list 为空，
+        # 不能因此就放弃 HEVC 轨道——否则会一直停在 H.264 的 720p。
         sources = [(m3u8_url_list, flv_url_list)]
-        if hevc_m3u8_list and hevc_flv_list:
+        if hevc_m3u8_list or hevc_flv_list:
             sources.append((hevc_m3u8_list, hevc_flv_list))
-        m3u8_url_list, flv_url_list = max(sources, key=lambda pair: _max_pixels(pair[0]))
+        m3u8_url_list, flv_url_list = max(
+            sources, key=lambda pair: max(_max_pixels(pair[0]), _max_pixels(pair[1]))
+        )
 
         # 部分房间只提供 FLV 或只提供 HLS，不能因为缺一种就判定为未开播
         if not m3u8_url_list and not flv_url_list:
