@@ -1405,8 +1405,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                 for pt_host in overseas_platform_host:
                                     if pt_host in record_url:
                                         rw_timeout = "50000000"
-                                        analyzeduration = "40000000"
-                                        probesize = "20000000"
+                                        analyzeduration = "5000000"
+                                        probesize = "5000000"
                                         bufsize = "15000k"
                                         max_muxing_queue_size = "2048"
                                         break
@@ -1415,7 +1415,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                     'ffmpeg', "-y",
                                     "-v", "verbose",
                                     "-rw_timeout", rw_timeout,
-                                    "-loglevel", "error",
+                                    "-loglevel", "warning",
                                     "-hide_banner",
                                     "-user_agent", user_agent,
                                     "-protocol_whitelist", "rtmp,crypto,file,http,https,tcp,tls,udp,rtp,httpproxy",
@@ -1440,6 +1440,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                     try:
                                         tqs_index = ffmpeg_command.index("-thread_queue_size")
                                         del ffmpeg_command[tqs_index:tqs_index + 2]
+                                        ffmpeg_command += ["-thread_queue_size", "1024"]
                                     except ValueError:
                                         pass
 
