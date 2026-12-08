@@ -2082,6 +2082,17 @@ except URLError:
 except Exception as err:
     print("An unexpected error occurred:", err)
 
+# 调度器只创建一次：它持有各平台车道的限速状态。之前这段放在下面的主循环里，
+# 每轮都会重建，车道计数被反复清零，限速形同虚设（状态行一直显示 0/1 这种数字）。
+schedule_enabled = read_optional_config('调度', '启用车道限速(是/否)', "是") != '否'
+schedule_interval = float(read_optional_config('调度', '每平台请求间隔(秒)', 1.0) or 1.0)
+schedule_cooldown = float(read_optional_config('调度', '风控冷却(秒)', 120.0) or 120.0)
+scheduler = Scheduler(
+    enabled=schedule_enabled,
+    interval=schedule_interval,
+    cooldown=schedule_cooldown,
+)
+
 while not exit_recording:
 
     try:
@@ -2113,14 +2124,6 @@ while not exit_recording:
     proxy_addr_bak = read_config_value(config, '录制设置', '代理地址', "")
     proxy_addr = None if not use_proxy else proxy_addr_bak
     max_request = int(read_config_value(config, '录制设置', '同一时间访问网络的线程数', 3))
-    schedule_enabled = read_optional_config('调度', '启用车道限速(是/否)', "是") != '否'
-    schedule_interval = float(read_optional_config('调度', '每平台请求间隔(秒)', 1.0) or 1.0)
-    schedule_cooldown = float(read_optional_config('调度', '风控冷却(秒)', 120.0) or 120.0)
-    scheduler = Scheduler(
-        enabled=schedule_enabled,
-        interval=schedule_interval,
-        cooldown=schedule_cooldown,
-    )
     delay_default = int(read_config_value(config, '录制设置', '循环时间(秒)', 120))
     local_delay_default = int(read_config_value(config, '录制设置', '排队读取网址时间(秒)', 0))
     loop_time = options.get(read_config_value(config, '录制设置', '是否显示循环秒数', "否"), False)
