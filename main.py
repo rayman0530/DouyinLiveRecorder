@@ -69,6 +69,54 @@ global_proxy = False
 weverse_cookie = ''
 weverse_refresh_token = ''
 berriz_cookie = ''
+
+# 正在运行的 ffmpeg 进程（退出兜底用）：强制退出时也要把它们收掉，
+# 否则 os._exit 之后 ffmpeg 会变成孤儿进程继续写盘。
+active_processes = set()
+active_processes_lock = threading.Lock()
+
+
+def register_process(process) -> None:
+    with active_processes_lock:
+        active_processes.add(process)
+
+
+def unregister_process(process) -> None:
+    with active_processes_lock:
+        active_processes.discard(process)
+
+
+def terminate_active_processes(timeout: float = 5.0) -> None:
+    """给所有还在跑的 ffmpeg 发退出信号，必要时强杀，避免留下孤儿进程。"""
+    with active_processes_lock:
+        processes = list(active_processes)
+
+    for process in processes:
+        if process.poll() is not None:
+            continue
+        try:
+            if process.stdin:
+                try:
+                    process.stdin.write(b'q')
+                    process.stdin.flush()
+                    process.stdin.close()
+                except Exception:
+                    pass
+            process.terminate()
+        except Exception:
+            pass
+
+    deadline = time.time() + timeout
+    for process in processes:
+        if process.poll() is not None:
+            continue
+        try:
+            process.wait(timeout=max(0.1, deadline - time.time()))
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
 recording_time_list = {}
 script_path = os.path.split(os.path.realpath(sys.argv[0]))[0]
 config_file = f'{script_path}/config/config.ini'
@@ -92,6 +140,8 @@ def signal_handler(_signal, _frame):
         exit_recording = True
     else:
         print("\n[!] 再次接收到信号，强制退出...")
+        # 先把还在录的 ffmpeg 收掉，再退出，避免留下孤儿进程继续写盘
+        terminate_active_processes()
         os._exit(0)
 
 
@@ -446,6 +496,7 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
     process = subprocess.Popen(
         ffmpeg_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
     )
+    register_process(process)
 
     def log_monitor():
         while not exit_recording:
@@ -485,12 +536,14 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
                 process.send_signal(signal.SIGINT)
             process.wait()
             log_thread.join(timeout=2)
+            unregister_process(process)
             return True
         time.sleep(1)
 
     return_code = process.returncode
     stop_time = time.strftime('%Y-%m-%d %H:%M:%S')
     process.wait()
+    unregister_process(process)
     log_thread.join(timeout=2)
     if return_code == 0:
         if converts_to_mp4 and save_type == 'TS':
@@ -2435,3 +2488,11 @@ if exit_recording:
     except KeyboardInterrupt:
         pass
     print("\n[!] 所有录制任务已结束。")
+    # 正常收尾：兜底收掉可能残留的 ffmpeg，然后主动退出，
+    # 不再依赖第二次 Ctrl+C，也不会留下未关闭的日志队列。
+    terminate_active_processes()
+    try:
+        logger.complete()
+    except Exception:
+        pass
+    os._exit(0)
