@@ -1137,7 +1137,11 @@ async def get_sooplive_stream_data(
     if cookies:
         headers['Cookie'] = cookies
 
-    if "sooplive.com" in url:
+    # play.sooplive.com 和 play.sooplive.co.kr 是同一个站，主播 id 相同。
+    # 全球接口依赖的 api.sooplive.com 已经解析不到（CNAME 指向的 CloudFront
+    # 分配没有 A 记录），所以 play.* 一律走按 bj_id 的老接口。
+    soop_host = urllib.parse.urlparse(url).netloc.lower()
+    if "sooplive.com" in url and not soop_host.startswith('play.sooplive.'):
         return await _fetch_web_stream_data_global(url, proxy_addr, cookies)
 
     clean_url = url.split('?')[0].rstrip('/')

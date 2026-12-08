@@ -116,7 +116,9 @@ def display_info() -> None:
                 break
             print(f"\r共监测{monitoring}个直播中", end=" | ")
             if scheduler.enabled:
-                print(f"平台车道数: {len(scheduler.snapshot())}", end=" | ")
+                lanes = scheduler.snapshot()
+                sent = sum(item['requests'] for item in lanes)
+                print(f"平台车道数: {len(lanes)}(已发请求 {sent})", end=" | ")
             else:
                 print(f"同一时间访问网络的线程数: {max_request}", end=" | ")
             print(f"是否开启代理录制: {'是' if use_proxy else '否'}", end=" | ")
@@ -317,32 +319,32 @@ def generate_subtitles(record_name: str, ass_filename: str, sub_format: str = 's
 
 
 def adjust_max_request() -> None:
+    """每 5 秒清空一次瞬时错误计数；仅在未启用车道限速时调整全局并发。"""
     global max_request, error_count, pre_max_request, error_window
     preset = max_request
 
     while not exit_recording:
         time.sleep(5)
         with max_request_lock:
-            if error_window:
-                error_rate = sum(error_window) / len(error_window)
-            else:
-                error_rate = 0
+            if not scheduler.enabled:
+                if error_window:
+                    error_rate = sum(error_window) / len(error_window)
+                else:
+                    error_rate = 0
 
-            if error_rate > error_threshold:
-                max_request = max(1, max_request - 1)
-            elif error_rate < error_threshold / 2 and max_request < preset:
-                max_request += 1
-            else:
-                pass
+                if error_rate > error_threshold:
+                    max_request = max(1, max_request - 1)
+                elif error_rate < error_threshold / 2 and max_request < preset:
+                    max_request += 1
 
-            if pre_max_request != max_request:
-                pre_max_request = max_request
-                print(f"\r同一时间访问网络的线程数动态改为 {max_request}")
+                if pre_max_request != max_request:
+                    pre_max_request = max_request
+                    print(f"\r同一时间访问网络的线程数动态改为 {max_request}")
 
-        error_window.append(error_count)
-        if len(error_window) > error_window_size:
-            error_window.pop(0)
-        error_count = 0
+            error_window.append(error_count)
+            if len(error_window) > error_window_size:
+                error_window.pop(0)
+            error_count = 0
 
 
 def push_message(record_name: str, live_url: str, content: str) -> None:
@@ -2310,6 +2312,7 @@ while not exit_recording:
                     'www.instagram.com',
                     'www.tiktok.com',
                     'play.sooplive.co.kr',
+                    'play.sooplive.com',
                     'm.sooplive.co.kr',
                     'www.sooplive.com',
                     'm.sooplive.com',
@@ -2418,9 +2421,8 @@ while not exit_recording:
     if first_run:
         t = threading.Thread(target=display_info, args=(), daemon=False)
         t.start()
-        if not scheduler.enabled:
-            t2 = threading.Thread(target=adjust_max_request, args=(), daemon=False)
-            t2.start()
+        t2 = threading.Thread(target=adjust_max_request, args=(), daemon=False)
+        t2.start()
         first_run = False
 
     time.sleep(3)
