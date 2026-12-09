@@ -1419,7 +1419,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                     "-hide_banner",
                                     "-user_agent", user_agent,
                                     "-protocol_whitelist", "rtmp,crypto,file,http,https,tcp,tls,udp,rtp,httpproxy",
-                                    "-thread_queue_size", "4096",
+                                    "-thread_queue_size", "1024",
                                     "-analyzeduration", analyzeduration,
                                     "-probesize", probesize,
                                     "-fflags", "+discardcorrupt+genpts+igndts",
@@ -1440,7 +1440,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                     try:
                                         tqs_index = ffmpeg_command.index("-thread_queue_size")
                                         del ffmpeg_command[tqs_index:tqs_index + 2]
-                                        ffmpeg_command += ["-thread_queue_size", "4096"]
+                                        ffmpeg_command += ["-thread_queue_size", "1024"]
                                     except ValueError:
                                         pass
 
